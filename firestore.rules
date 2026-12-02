@@ -1,0 +1,184 @@
+rules_version = '2';
+
+// Deploy with: firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isStaff() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'staff';
+    }
+
+    // A profile's phone number must be the one Firebase Auth verified for this user.
+    function phoneVerified() {
+      return request.resource.data.get('phoneNumber', null) == null
+        || request.resource.data.phoneNumber == request.auth.token.phone_number;
+    }
+
+    // Customers can only spend points (redeeming at checkout); staff can only add them.
+    function points(data) {
+      return data.get('points', 0);
+    }
+
+    // The birthday can be set once; changing it later would mint extra birthday vouchers.
+    function birthdaySetOnce() {
+      return resource.data.get('birthdayMonth', null) == null
+        || (request.resource.data.birthdayMonth == resource.data.birthdayMonth
+          && request.resource.data.birthdayDay == resource.data.birthdayDay);
+    }
+
+    // Vouchers a user may give themselves: exactly the terms in Vouchers.kt, phone accounts only.
+    function validAutoVoucher(uid, voucherId) {
+      let v = request.resource.data;
+      let profile = get(/databases/$(database)/documents/users/$(uid)).data;
+      return request.auth.token.phone_number != null
+        && v.usedAt == null
+        && v.expiresAt <= request.time + duration.value(32, 'd')
+        && (
+          (voucherId == 'welcome'
+            && v.type == 'amount' && v.value == 10000 && v.maxDiscount == 0 && v.minSpend == 30000)
+          ||
+          (voucherId == 'referred'
+            && getAfter(/databases/$(database)/documents/users/$(uid)).data.get('referredBy', null) != null
+            && v.type == 'amount' && v.value == 15000 && v.maxDiscount == 0 && v.minSpend == 40000)
+          ||
+          (voucherId == 'birthday-' + string(request.time.year())
+            && profile.get('birthdayMonth', 0) == request.time.month()
+            && v.type == 'percent' && v.value == 20 && v.maxDiscount == 50000 && v.minSpend == 0)
+        );
+    }
+
+    // Invite codes: your own code is set once and must point back at you; the code you
+    // entered is set once, must be a real code, and can't be your own.
+    function referralFieldsValid() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let ownCodeOk = after.get('referralCode', null) == before.get('referralCode', null)
+        || (before.get('referralCode', null) == null
+          && getAfter(/databases/$(database)/documents/referralCodes/$(after.referralCode)).data.uid == request.auth.uid);
+      let invitedOk = (after.get('referredBy', null) == before.get('referredBy', null)
+          && after.get('referredByCode', null) == before.get('referredByCode', null))
+        || (before.get('referredBy', null) == null
+          && request.auth.token.phone_number != null
+          && after.referredBy != request.auth.uid
+          && get(/databases/$(database)/documents/referralCodes/$(after.referredByCode)).data.uid == after.referredBy);
+      return ownCodeOk && invitedOk;
+    }
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      // New users always start as customers. Promote staff from the Firebase console.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.role == 'customer'
+        && request.resource.data.memberTier == 'NONE'
+        && points(request.resource.data) == 0
+        && phoneVerified();
+      // MVP: users may set their own membership after the simulated purchase.
+      // PRODUCTION: remove 'memberTier' and 'memberUntil' from this list and have a
+      // Cloud Function write them after verifying the Google Play purchase.
+      allow update: if signedIn() && request.auth.uid == uid
+        && onlyChanges(['displayName', 'phoneNumber', 'memberTier', 'memberUntil', 'points',
+                        'birthdayMonth', 'birthdayDay', 'referralCode', 'referredBy', 'referredByCode'])
+        && points(request.resource.data) <= points(resource.data)
+        && birthdaySetOnce()
+        && referralFieldsValid()
+        && phoneVerified();
+      // Staff credit points (and close out a friend's referral) when they mark an order served.
+      allow update: if isStaff()
+        && onlyChanges(['points', 'referralRewarded'])
+        && points(request.resource.data) >= points(resource.data);
+
+      match /vouchers/{voucherId} {
+        allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+        allow create: if isStaff()
+          || (signedIn() && request.auth.uid == uid && validAutoVoucher(uid, voucherId));
+        // Using a voucher: the owner marks it used, once.
+        allow update: if signedIn() && request.auth.uid == uid
+          && resource.data.usedAt == null
+          && onlyChanges(['usedAt', 'usedOrderId'])
+          && request.resource.data.usedAt == request.time;
+      }
+
+      match /referrals/{friendUid} {
+        allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+        // Written by the friend in the same batch that records who invited them.
+        allow create: if signedIn() && request.auth.uid == friendUid
+          && getAfter(/databases/$(database)/documents/users/$(friendUid)).data.get('referredBy', null) == uid
+          && request.resource.data.rewarded == false;
+        allow update: if isStaff() && onlyChanges(['rewarded', 'rewardedAt']);
+      }
+
+      match /points/{entryId} {
+        allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+        allow create: if (signedIn() && request.auth.uid == uid && request.resource.data.delta < 0)
+          || (isStaff() && request.resource.data.delta > 0);
+      }
+    }
+
+    match /referralCodes/{code} {
+      // Look up one code at a time; listing all codes is not allowed.
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && request.auth.token.phone_number != null
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.referralCode == code;
+    }
+
+    // payments/{providerOrderId} is written only by Cloud Functions (Admin SDK); no client access.
+
+    match /restaurants/{restaurantId} {
+      allow read: if true;
+      allow write: if isStaff();
+
+      match /menu/{itemId} {
+        allow read: if true;
+        allow write: if isStaff();
+        // Diners may only lower stock (by placing an order), never below zero.
+        allow update: if signedIn()
+          && onlyChanges(['stock'])
+          && request.resource.data.stock < resource.data.stock
+          && request.resource.data.stock >= 0;
+      }
+
+      match /tables/{tableId} {
+        allow read: if true;
+        allow write: if isStaff();
+        // Diners may claim a free table for themselves, take over a table staff
+        // seated as a walk-in, or free a table they hold.
+        allow update: if signedIn()
+          && onlyChanges(['occupied', 'occupiedBy', 'occupiedAt'])
+          && (
+            (resource.data.occupied == false
+              && request.resource.data.occupied == true
+              && request.resource.data.occupiedBy == request.auth.uid)
+            ||
+            (resource.data.occupied == true
+              && resource.data.occupiedBy == 'walk-in'
+              && request.resource.data.occupied == true
+              && request.resource.data.occupiedBy == request.auth.uid)
+            ||
+            (resource.data.occupied == true
+              && resource.data.occupiedBy == request.auth.uid
+              && request.resource.data.occupied == false)
+          );
+      }
+
+      match /orders/{orderId} {
+        // New orders start unpaid; only staff (cash) or the payment server mark them paid.
+        allow create: if signedIn() && request.resource.data.uid == request.auth.uid
+          && request.resource.data.get('paymentStatus', 'unpaid') == 'unpaid'
+          && !request.resource.data.keys().hasAny(['paymentMethod', 'paidAt', 'payment']);
+        allow read: if signedIn() && (resource.data.uid == request.auth.uid || isStaff());
+        allow update, delete: if isStaff();
+      }
+    }
+  }
+}

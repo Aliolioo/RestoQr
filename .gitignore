@@ -1,0 +1,17 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+# Per-developer Firebase config - download your own from the Firebase console
+app/google-services.json
+
+# Cloud Functions
+functions/node_modules/
+functions/lib/
+firebase-debug.log
