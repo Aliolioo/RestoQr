@@ -122,7 +122,8 @@ class MenuViewModel(
         auth.uid.flatMapLatest { uid ->
             combine(
                 members.observeProfile(uid),
-                voucherRepo.observe(uid),
+                // Vouchers are optional extras; ordering must keep working without them.
+                voucherRepo.observe(uid).catch { emit(emptyList()) },
                 orderRepo.observeMine(restaurantId, uid),
             ) { profile, vouchers, orders ->
                 val startOfDay = startOfToday()

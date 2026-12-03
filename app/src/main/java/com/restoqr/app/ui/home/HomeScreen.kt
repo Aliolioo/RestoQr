@@ -77,7 +77,8 @@ class HomeViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     val ui: StateFlow<HomeUi> = auth.uid
         .flatMapLatest { uid ->
-            combine(members.observeProfile(uid), vouchers.observe(uid)) { profile, list ->
+            // A vouchers problem shouldn't hide the profile, so it falls back to none.
+            combine(members.observeProfile(uid), vouchers.observe(uid).catch { emit(emptyList()) }) { profile, list ->
                 HomeUi(loading = false, profile = profile, activeVouchers = list.count { it.isActive() })
             }
         }
